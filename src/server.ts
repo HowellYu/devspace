@@ -57,6 +57,7 @@ import {
   invokeRednoteBridge,
   rednoteReadArgs,
 } from "./rednote-bridge.js";
+import { invokeHostManagement, type HostManagementRequest } from "./host-management-bridge.js";
 import {
   createProjectMemoryManager,
   type ProjectMemoryManager,
@@ -205,6 +206,7 @@ const toolNames = {
   stopWorker: "stop_worker",
   rednoteStatus: "rednote_status",
   rednoteRead: "rednote_read",
+  hostManage: "host_manage",
 } as const;
 
 interface ToolLogFields {
@@ -221,7 +223,7 @@ interface ToolLogFields {
 
 function serverInstructions(config: ServerConfig): string {
   const roots = `Permitted project roots are: ${config.allowedRoots.join(", ")}. When the user names one of these projects, call ${toolNames.openWorkspace} with its exact path first; do not try to enumerate a parent directory.`;
-  const maintenance = ` For explicit DevSpace recovery work, open the DevSpace project first; you may inspect or restart only its LaunchAgent with launchctl print or launchctl kickstart -k gui/$(id -u)/dev.devspace.agent.`;
+  const maintenance = ` For explicit DevSpace recovery work, open the DevSpace project first; you may inspect or restart only its LaunchAgent with launchctl print or launchctl kickstart -k gui/$(id -u)/dev.devspace.agent. For approved macOS service, Home Assistant, Docker, deployment, or GitHub work, open the exact project and call host_manage with operation=capabilities. If this published app omits host_manage, use bash with the exact devspace host bridge <JSON> command; DevSpace intercepts it before spawning a shell. Supply only approved identifiers, never credentials or arbitrary host commands.`;
   const artifactInstruction = config.artifactsEnabled && isArtifactDownloadSupportedPlatform()
     ? " When the user supplies or generates a file that is not present on the DevSpace host, use download_artifact with its native file value, the existing workspace ID, and a suitable relative destination path chosen from the user's request and project structure. The tool refuses to overwrite an existing destination and returns the normalized workspace-relative path. Use normal workspace tools when explicit inspection, replacement, movement, renaming, or deletion is needed. Do not recreate binary files with write/edit calls or place signed URLs, native file objects, base64 content, or invented host paths in shell commands or logs."
     : "";
@@ -487,6 +489,29 @@ function textBlock(text: string): ToolContent {
 }
 
 const SHELL_WORKER_BRIDGE_PREFIX = "devspace agents bridge ";
+const SHELL_HOST_BRIDGE_PREFIX = "devspace host bridge ";
+
+function parseShellHostBridgeRequest(command: string): Omit<HostManagementRequest, "client_workspace"> | null {
+  const trimmed = command.trim();
+  if (!trimmed.startsWith(SHELL_HOST_BRIDGE_PREFIX)) return null;
+  const payload = trimmed.slice(SHELL_HOST_BRIDGE_PREFIX.length);
+  if (payload.length > 4096) throw new Error("Host request is too large.");
+  try {
+    return z.object({
+      operation: z.enum([
+        "capabilities", "service.inspect", "service.install", "service.register", "service.restart", "service.unregister",
+        "ha.entities", "ha.integrations", "ha.call", "docker.inspect", "docker.validate", "docker.logs",
+        "docker.start", "docker.restart", "docker.stop", "deploy.check", "deploy.apply", "deploy.rollback", "git.publish",
+      ]),
+      project: z.string().optional(), service: z.string().optional(),
+      container: z.string().optional(), profile: z.string().optional(),
+      prefix: z.string().optional(), entity_id: z.string().optional(),
+      receipt: z.string().optional(),
+    }).strict().parse(JSON.parse(payload));
+  } catch {
+    throw new Error("Invalid structured host request.");
+  }
+}
 
 function parseShellWorkerBridgeRequest(command: string): ShellWorkerBridgeRequest | null {
   const trimmed = command.trim();
@@ -987,6 +1012,44 @@ export function createMcpServer(
         content: [textBlock(result)],
         structuredContent: { result },
       };
+    },
+  );
+
+  registerAppTool(
+    server,
+    toolNames.hostManage,
+    {
+      title: "Manage approved local services",
+      description: "Invoke a structured, owner-approved macOS host operation through Clawd. Open the exact approved project first. Call capabilities to discover the allowlist. No shell commands, credentials, or arbitrary paths are accepted.",
+      inputSchema: {
+        workspaceId: z.string(),
+        operation: z.enum([
+          "capabilities", "service.inspect", "service.install", "service.register", "service.restart", "service.unregister",
+          "ha.entities", "ha.integrations", "ha.call",
+          "docker.inspect", "docker.validate", "docker.logs", "docker.start", "docker.restart", "docker.stop",
+          "deploy.check", "deploy.apply", "deploy.rollback", "git.publish",
+        ]),
+        project: z.string().optional(),
+        service: z.string().optional(),
+        container: z.string().optional(),
+        profile: z.string().optional(),
+        prefix: z.string().optional(),
+        entity_id: z.string().optional(),
+        receipt: z.string().optional(),
+      },
+      outputSchema: resultOutputSchema(),
+      _meta: {},
+      annotations: { readOnlyHint: false, destructiveHint: true,
+                     idempotentHint: false, openWorldHint: false },
+    },
+    async ({ workspaceId, ...request }) => {
+      const startedAt = performance.now();
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const result = await invokeHostManagement({ ...request, client_workspace: workspace.root });
+      const formatted = JSON.stringify(result);
+      logToolCall(config, { tool: toolNames.hostManage, workspaceId,
+                            success: true, durationMs: Math.round(performance.now() - startedAt) });
+      return { content: [textBlock(formatted)], structuredContent: { result: formatted } };
     },
   );
 
@@ -2028,15 +2091,28 @@ export function createMcpServer(
         workingDirectory,
       );
       let response: Awaited<ReturnType<typeof runShellTool>> | undefined;
+      let hostBridgeRequest: Omit<HostManagementRequest, "client_workspace"> | null = null;
       let bridgeRequest: ShellWorkerBridgeRequest | null = null;
       try {
+        hostBridgeRequest = parseShellHostBridgeRequest(input.command);
         bridgeRequest = parseShellWorkerBridgeRequest(input.command);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         response = { content: [textBlock(message)], isError: true };
       }
 
-      if (bridgeRequest) {
+      if (hostBridgeRequest) {
+        try {
+          const result = await invokeHostManagement({
+            ...hostBridgeRequest,
+            client_workspace: workspace.root,
+          });
+          response = { content: [textBlock(JSON.stringify(result))] };
+        } catch (error) {
+          response = { content: [textBlock(error instanceof Error ? error.message : "Host request failed.")],
+                       isError: true };
+        }
+      } else if (bridgeRequest) {
         if (!config.subagents) {
           response = {
             content: [textBlock("DevSpace subagents are disabled for this server.")],
