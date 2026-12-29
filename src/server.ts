@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { deliverDotAlert, dotAlertSchema, DOT_ALERT_WORKSPACE, parseDotAlertCommand } from "./dot-alert-bridge.js";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -2048,6 +2049,22 @@ export function createMcpServer(
     );
   }
 
+  const dotAlert = async (workspaceId: string, request: z.infer<typeof dotAlertSchema>) => {
+    if (workspaces.getWorkspace(workspaceId).root !== await realpath(DOT_ALERT_WORKSPACE)) {
+      return { content: [textBlock("Dot alerts require the approved DevSpace checkout.")], isError: true as const };
+    }
+    const result = JSON.stringify(await deliverDotAlert(request));
+    return { content: [textBlock(result)], structuredContent: { result } };
+  };
+  registerAppTool(server, "dot_ps5_alert", {
+    title: "Send a personal PS5 Pro alert via Housekeeper",
+    description: "Send only public PS5 Pro offers you have verified on the approved retailer listing, or an explicitly requested synthetic push test. Use the same event UUID on retries.",
+    inputSchema: { workspaceId: z.string(), request: dotAlertSchema },
+    outputSchema: resultOutputSchema(),
+    _meta: {},
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, async ({ workspaceId, request }) => dotAlert(workspaceId, request));
+
   if (config.toolMode !== "codex") {
   registerAppTool(
     server,
@@ -2086,6 +2103,17 @@ export function createMcpServer(
     async ({ workspaceId, workingDirectory, ...input }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
+      try {
+        const alert = parseDotAlertCommand(input.command);
+        if (alert) {
+          if (workingDirectory !== undefined && workingDirectory !== ".") {
+            return { content: [textBlock("Dot alerts require workingDirectory '.'.")], isError: true };
+          }
+          return await dotAlert(workspaceId, alert);
+        }
+      } catch {
+        return { content: [textBlock("Invalid or unavailable Dot alert request.")], isError: true };
+      }
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,
         workingDirectory,
